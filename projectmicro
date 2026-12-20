@@ -1,0 +1,304 @@
+
+//  PİN TANIMLARI
+
+const int A_RED = 2;    // A yolu kırmızı LED
+const int A_YEL = 3;    // A yolu sarı LED
+const int A_GRN = 4;    // A yolu yeşil LED
+const int B_RED = 5;    // B yolu kırmızı LED
+const int B_YEL = 6;    // B yolu sarı LED
+const int B_GRN = 7;    // B yolu yeşil LED
+const int P_RED = 8;    // Yaya kırmızı LED
+const int P_GRN = 9;    // Yaya yeşil LED
+
+// 7-segment ekranın a, b, c, d, e, f, g çubuklarının bağlı olduğu pinler
+const int SEG_PINS[7] = {10, 11, 12, 13, A0, A1, A2};
+
+const int BTN_PED = A3; // Yaya butonu
+
+
+// SÜRELER (milisaniye, 1000 ms = 1 saniye)
+
+const unsigned long T_STARTUP   = 3000;  // Açılışta 3 sn bütün ışıklar kırmızı
+const unsigned long T_GREEN     = 8000;  // Her yolun yeşil süresi: 8 sn
+const unsigned long T_YELLOW    = 2000;  // Sarı süresi: 2 sn
+const unsigned long T_ALL_RED   = 1000;  // Fazlar arası güvenlik süresi: 1 sn hepsi kırmızı
+const unsigned long T_PED_WALK  = 7000;  // Yaya yeşili: 7 sn
+const unsigned long T_PED_CLEAR = 3000;  // Yaya yeşili yanıp söner: 3 sn
+const unsigned long T_DEBOUNCE  = 30;    // Buton titreşimini filtreleme süresi: 30 ms
+const unsigned long T_STUCK     = 8000;  // 8 sn basılı kalan buton "takılı" sayılır
+
+
+//  DURUMLAR (State Machine)
+
+const int ST_STARTUP   = 0;  // Açılış: hepsi kırmızı
+const int ST_A_GREEN   = 1;  // A yolu yeşil
+const int ST_A_YELLOW  = 2;  // A yolu sarı
+const int ST_B_GREEN   = 3;  // B yolu yeşil
+const int ST_B_YELLOW  = 4;  // B yolu sarı
+const int ST_ALL_RED   = 5;  // Güvenlik arası: hepsi kırmızı
+const int ST_PED_WALK  = 6;  // Yayalar geçiyor
+const int ST_PED_CLEAR = 7;  // Yaya yeşili yanıp sönüyor
+const int ST_FAULT     = 8;  // Hata modu: sarılar yanıp söner
+
+const char* STATE_NAMES[9] = {"STARTUP","A_GREEN","A_YELLOW","B_GREEN","B_YELLOW","ALL_RED","PED_WALK","PED_CLEAR","FAULT"};
+
+// Ekran ortak katot ise false. Ortak anot ise true.
+const bool COMMON_ANODE = false;
+
+
+// DEĞİŞKENLER
+
+int state = ST_STARTUP;          // Şu anki durum
+int afterAllRed = ST_A_GREEN;    // ALL_RED bittikten sonra hangi duruma geçilecek
+int roadAfterPed = ST_A_GREEN;   // Yaya geçişinden sonra hangi yol yeşil olacak
+unsigned long stateStart = 0;    // Şu anki duruma girildiği zaman
+
+// Buton değişkenleri
+bool btnStable = false;
+bool btnLastRaw = false;
+unsigned long btnLastChange = 0;
+unsigned long btnPressedSince = 0;
+bool btnStuck = false;
+bool btnStuckReported = false;
+
+bool pedRequest = false;         // Bekleyen yaya isteği var mı
+unsigned long totalPed = 0;      // Toplam yaya geçişi
+unsigned long cycles = 0;        // Toplam döngü
+bool injectTest = false;         // 'x' güvenlik testi
+
+// 8 LED'in durumu (true = yanık)
+bool aR, aY, aG, bR, bY, bG, pR, pG;
+
+
+// 7-SEGMENT EKRAN  (sıra: a, b, c, d, e, f, g)
+const byte DIGITS[10][7] = {
+  {1,1,1,1,1,1,0},  // 0
+  {0,1,1,0,0,0,0},  // 1
+  {1,1,0,1,1,0,1},  // 2
+  {1,1,1,1,0,0,1},  // 3
+  {0,1,1,0,0,1,1},  // 4
+  {1,0,1,1,0,1,1},  // 5
+  {1,0,1,1,1,1,1},  // 6
+  {1,1,1,0,0,0,0},  // 7
+  {1,1,1,1,1,1,1},  // 8
+  {1,1,1,1,0,1,1}   // 9
+};
+const byte SEG_E[7]   = {1,0,0,1,1,1,1};  // "E": hata
+const byte SEG_P[7]   = {1,1,0,0,1,1,1};  // "P": yaya isteği alındı
+const byte SEG_OFF[7] = {0,0,0,0,0,0,0};  // Ekran boş
+
+void showSegments(const byte seg[]) {
+  for (int i = 0; i < 7; i++) {
+    bool on = (seg[i] == 1);
+    if (COMMON_ANODE) on = !on;
+    digitalWrite(SEG_PINS[i], on ? HIGH : LOW);
+  }
+}
+
+
+//  BUTON OKUMA (debounce + takılı buton kontrolü)
+
+bool buttonPressed(unsigned long now) {
+  bool raw = (digitalRead(BTN_PED) == LOW);   // INPUT_PULLUP: basılı = LOW
+  bool pressed = false;
+
+  if (raw != btnLastRaw) { btnLastRaw = raw; btnLastChange = now; }
+
+  if ((now - btnLastChange) >= T_DEBOUNCE && raw != btnStable) {
+    btnStable = raw;
+    if (btnStable) { btnPressedSince = now; pressed = true; }
+    else { btnStuck = false; btnStuckReported = false; }
+  }
+
+  if (btnStable && (now - btnPressedSince) >= T_STUCK) btnStuck = true;
+
+  return pressed && !btnStuck;
+}
+
+
+//DURUMA GÖRE IŞIKLAR
+
+void lightsFor(int s, unsigned long now) {
+  aR = true; aY = false; aG = false;
+  bR = true; bY = false; bG = false;
+  pR = true; pG = false;
+
+  if (s == ST_A_GREEN)   { aR = false; aG = true; }
+  if (s == ST_A_YELLOW)  { aR = false; aY = true; }
+  if (s == ST_B_GREEN)   { bR = false; bG = true; }
+  if (s == ST_B_YELLOW)  { bR = false; bY = true; }
+  if (s == ST_PED_WALK)  { pR = false; pG = true; }
+  if (s == ST_PED_CLEAR) { pR = false; pG = ((now / 250) % 2 == 0); }
+  if (s == ST_FAULT)     { aR = false; bR = false; aY = ((now / 500) % 2 == 0); bY = aY; }
+}
+
+
+// GÜVENLİK KONTROLÜ
+
+bool isSafe() {
+  if (aR && (aG || aY)) return false;
+  if (bR && (bG || bY)) return false;
+  if (pR && pG) return false;
+
+  int openCount = 0;
+  if (aG || aY) openCount++;
+  if (bG || bY) openCount++;
+  if (pG) openCount++;
+  return openCount <= 1;
+}
+
+void writeLights() {
+  digitalWrite(A_RED, aR ? HIGH : LOW);
+  digitalWrite(A_YEL, aY ? HIGH : LOW);
+  digitalWrite(A_GRN, aG ? HIGH : LOW);
+  digitalWrite(B_RED, bR ? HIGH : LOW);
+  digitalWrite(B_YEL, bY ? HIGH : LOW);
+  digitalWrite(B_GRN, bG ? HIGH : LOW);
+  digitalWrite(P_RED, pR ? HIGH : LOW);
+  digitalWrite(P_GRN, pG ? HIGH : LOW);
+}
+
+
+//EKRANDA NE GÖSTERİLECEK
+
+void updateDisplay(unsigned long now) {
+  unsigned long t = now - stateStart;
+
+  if (state == ST_FAULT) {
+    showSegments(SEG_E);
+  } else if (state == ST_PED_WALK || state == ST_PED_CLEAR) {
+    unsigned long elapsed = t;
+    if (state == ST_PED_CLEAR) elapsed = T_PED_WALK + t;
+    unsigned long total = T_PED_WALK + T_PED_CLEAR;
+    unsigned long remain = 0;
+    if (elapsed < total) remain = (total - elapsed + 999) / 1000;
+    if (remain > 9) remain = 9;
+    showSegments(DIGITS[remain]);
+  } else if (pedRequest) {
+    showSegments(SEG_P);
+  } else if (state == ST_A_GREEN || state == ST_B_GREEN) {
+    unsigned long remain = 0;
+    if (t < T_GREEN) remain = (T_GREEN - t + 999) / 1000;
+    if (remain > 9) remain = 9;
+    showSegments(DIGITS[remain]);
+  } else {
+    showSegments(SEG_OFF);
+  }
+}
+
+// SERİ MONİTÖR'E YAZDIRMA
+
+void logState() {
+  Serial.print("t="); Serial.print(millis());
+  Serial.print(" state="); Serial.print(STATE_NAMES[state]);
+  Serial.print(" ped="); Serial.println(pedRequest ? 1 : 0);
+}
+
+void logFault(const char* msg) {
+  Serial.print("t="); Serial.print(millis());
+  Serial.print(" FAULT: "); Serial.println(msg);
+}
+
+//  YENİ DURUMA GEÇİŞ
+
+void enterState(int s, unsigned long now) {
+  state = s;
+  stateStart = now;
+  if (s == ST_A_GREEN) cycles++;
+  if (s == ST_PED_WALK) { pedRequest = false; totalPed++; }
+  logState();
+}
+
+
+// DURUM MAKİNESİ
+
+void runFSM(unsigned long now) {
+  unsigned long t = now - stateStart;
+
+  if (state == ST_STARTUP) {
+    if (t >= T_STARTUP) enterState(ST_A_GREEN, now);
+  } else if (state == ST_A_GREEN) {
+    if (t >= T_GREEN) enterState(ST_A_YELLOW, now);
+  } else if (state == ST_A_YELLOW) {
+    if (t >= T_YELLOW) {
+      roadAfterPed = ST_B_GREEN;
+      afterAllRed = pedRequest ? ST_PED_WALK : ST_B_GREEN;
+      enterState(ST_ALL_RED, now);
+    }
+  } else if (state == ST_B_GREEN) {
+    if (t >= T_GREEN) enterState(ST_B_YELLOW, now);
+  } else if (state == ST_B_YELLOW) {
+    if (t >= T_YELLOW) {
+      roadAfterPed = ST_A_GREEN;
+      afterAllRed = pedRequest ? ST_PED_WALK : ST_A_GREEN;
+      enterState(ST_ALL_RED, now);
+    }
+  } else if (state == ST_ALL_RED) {
+    if (t >= T_ALL_RED) enterState(afterAllRed, now);
+  } else if (state == ST_PED_WALK) {
+    if (t >= T_PED_WALK) enterState(ST_PED_CLEAR, now);
+  } else if (state == ST_PED_CLEAR) {
+    if (t >= T_PED_CLEAR) { afterAllRed = roadAfterPed; enterState(ST_ALL_RED, now); }
+  }
+  // ST_FAULT: sadece reset ile çıkılır
+}
+
+// BUTONU İŞLEME
+
+void readInputs(unsigned long now) {
+  if (buttonPressed(now)) {
+    if (state != ST_PED_WALK && state != ST_PED_CLEAR) pedRequest = true;
+  }
+  if (btnStuck && !btnStuckReported) { logFault("pedestrian button stuck"); btnStuckReported = true; }
+  if (btnStuck) pedRequest = true;
+}
+
+// SERİ MONİTÖR KOMUTLARI ('s' = istatistik, 'x' = güvenlik testi)
+
+void readSerial() {
+  while (Serial.available() > 0) {
+    char c = Serial.read();
+    if (c == 's') { Serial.print("STATS ped="); Serial.print(totalPed); Serial.print(" cycles="); Serial.println(cycles); }
+    if (c == 'x') { injectTest = true; Serial.println("TEST: conflict injection armed"); }
+  }
+}
+
+// SETUP
+
+void setup() {
+  pinMode(A_RED, OUTPUT); pinMode(A_YEL, OUTPUT); pinMode(A_GRN, OUTPUT);
+  pinMode(B_RED, OUTPUT); pinMode(B_YEL, OUTPUT); pinMode(B_GRN, OUTPUT);
+  pinMode(P_RED, OUTPUT); pinMode(P_GRN, OUTPUT);
+  for (int i = 0; i < 7; i++) pinMode(SEG_PINS[i], OUTPUT);
+  pinMode(BTN_PED, INPUT_PULLUP);
+
+  Serial.begin(9600);
+  Serial.println("Intersection Traffic Signaling started");
+  enterState(ST_STARTUP, millis());
+}
+
+// LOOP
+
+void loop() {
+  unsigned long now = millis();
+
+  readSerial();
+  readInputs(now);
+  runFSM(now);
+  lightsFor(state, now);
+
+  if (injectTest && (state == ST_A_GREEN || state == ST_B_GREEN)) {
+    if (state == ST_A_GREEN) { bR = false; bG = true; }
+    else { aR = false; aG = true; }
+    injectTest = false;
+  }
+
+  if (state != ST_FAULT && !isSafe()) {
+    logFault("conflicting greens detected");
+    enterState(ST_FAULT, now);
+    lightsFor(ST_FAULT, now);
+  }
+
+  writeLights();
+  updateDisplay(now);
+}
